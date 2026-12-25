@@ -350,13 +350,6 @@ def _normalize_download_settings(downloads):
         minimum=1,
         maximum=10080,
     )
-    output_suffix = str(
-        raw_torrent_client.get('unpackerr_output_suffix')
-        or (defaults.get('torrent_client', {}) or {}).get('unpackerr_output_suffix', '_unpackerred')
-    ).strip()
-    merged['torrent_client']['unpackerr_output_suffix'] = (
-        output_suffix if output_suffix and '/' not in output_suffix and '\\' not in output_suffix else '_unpackerred'
-    )
     raw_usenet_client = dict(raw_downloads.get('usenet_client') or {})
     merged['usenet_client'] = _normalize_download_client_config(
         raw_usenet_client,

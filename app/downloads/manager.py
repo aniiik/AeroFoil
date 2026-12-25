@@ -1694,6 +1694,8 @@ def _should_use_hardlinks_when_seeding(client_cfg):
 UNPACKERR_ARCHIVE_EXTENSIONS = (".rar", ".zip", ".7z", ".r00", ".001")
 UNPACKERR_SETTLE_SECONDS = 60
 UNPACKERR_WAIT_STATE = "waiting_for_extraction"
+# Hardcoded in Unpackerr (pkg/unpackerr/start.go).
+UNPACKERR_OUTPUT_SUFFIX = "_unpackerred"
 
 
 def _should_wait_for_unpackerr(client_cfg):
@@ -1708,14 +1710,6 @@ def _get_unpackerr_timeout_seconds(client_cfg):
     except (TypeError, ValueError):
         minutes = 60
     return max(1, minutes) * 60
-
-
-def _get_unpackerr_output_suffix(client_cfg):
-    cfg = client_cfg or {}
-    suffix = str(cfg.get("unpackerr_output_suffix") or "").strip()
-    if not suffix or "/" in suffix or "\\" in suffix:
-        return "_unpackerred"
-    return suffix
 
 
 def _is_archive_filename(filename):
@@ -1735,11 +1729,26 @@ def _contains_archive_files(src_path):
     return False
 
 
-def _get_unpackerr_output_dirs(src_path, suffix):
+def _get_unpackerr_renamed_dir(src_path):
+    # Unpackerr moves a lone archive's output from "<name>.rar_unpackerred" to "<name>".
     base = os.path.normpath(src_path)
-    candidates = [base + suffix]
-    if os.path.isfile(base):
-        candidates.append(os.path.splitext(base)[0] + suffix)
+    if not os.path.isfile(base) or not _is_archive_filename(base):
+        return None
+    return os.path.splitext(base)[0]
+
+
+def _get_unpackerr_log_path(folder, src_path):
+    archive_name = os.path.basename(os.path.normpath(src_path))
+    return os.path.join(folder, f"{UNPACKERR_OUTPUT_SUFFIX}.{archive_name}.txt")
+
+
+def _get_unpackerr_output_dirs(src_path):
+    base = os.path.normpath(src_path)
+    candidates = []
+    renamed_dir = _get_unpackerr_renamed_dir(base)
+    if renamed_dir and os.path.isfile(_get_unpackerr_log_path(renamed_dir, base)):
+        candidates.append(renamed_dir)
+    candidates.append(base + UNPACKERR_OUTPUT_SUFFIX)
     output_dirs = []
     for candidate in candidates:
         if os.path.isdir(candidate) and candidate not in output_dirs:
@@ -1747,9 +1756,27 @@ def _get_unpackerr_output_dirs(src_path, suffix):
     return output_dirs
 
 
-def _is_extraction_settled(root_path, files, suffix):
+def _is_unpackerr_rename_pending(src_path):
+    renamed_dir = _get_unpackerr_renamed_dir(src_path)
+    if not renamed_dir:
+        return False
+    temp_dir = os.path.normpath(src_path) + UNPACKERR_OUTPUT_SUFFIX
+    if not os.path.isdir(temp_dir):
+        return False
+    if os.path.isfile(_get_unpackerr_log_path(renamed_dir, src_path)):
+        # The log has moved but other files are still on their way.
+        return True
+    try:
+        log_age = time.time() - os.path.getmtime(_get_unpackerr_log_path(temp_dir, src_path))
+    except OSError:
+        return False
+    # Unpackerr renames right after writing the log. An old log means the name was taken and it kept the temp folder.
+    return log_age < UNPACKERR_SETTLE_SECONDS
+
+
+def _is_extraction_settled(root_path, files):
     if os.path.isdir(root_path):
-        log_prefix = f"{suffix}."
+        log_prefix = f"{UNPACKERR_OUTPUT_SUFFIX}."
         for _, _, filenames in os.walk(root_path):
             for name in filenames:
                 if name.startswith(log_prefix) and name.lower().endswith(".txt"):
@@ -1775,26 +1802,28 @@ def _prepare_unpackerr_import(info, match, client_cfg):
     if not src_path or not os.path.exists(src_path):
         return match, False
 
-    suffix = _get_unpackerr_output_suffix(client_cfg)
     ready_item = None
     waiting_reason = None
 
-    for output_dir in _get_unpackerr_output_dirs(src_path, suffix):
-        files = _iter_importable_download_files(output_dir)
-        if not files:
-            continue
-        if _is_extraction_settled(output_dir, files, suffix):
-            ready_item = dict(match, path=output_dir)
-        else:
-            waiting_reason = "Unpackerr is still extracting"
-        break
+    if _is_unpackerr_rename_pending(src_path):
+        waiting_reason = "Unpackerr is moving extracted files"
+    else:
+        for output_dir in _get_unpackerr_output_dirs(src_path):
+            files = _iter_importable_download_files(output_dir)
+            if not files:
+                continue
+            if _is_extraction_settled(output_dir, files):
+                ready_item = dict(match, path=output_dir)
+            else:
+                waiting_reason = "Unpackerr is still extracting"
+            break
 
     if ready_item is None and waiting_reason is None:
         files = _iter_importable_download_files(src_path)
         has_archives = _contains_archive_files(src_path)
         if files and not has_archives:
             ready_item = match
-        elif files and _is_extraction_settled(src_path, files, suffix):
+        elif files and _is_extraction_settled(src_path, files):
             ready_item = match
         elif files:
             waiting_reason = "Unpackerr is still extracting"
@@ -1825,6 +1854,29 @@ def _prepare_unpackerr_import(info, match, client_cfg):
         logger.info("Download %s: %s", src_path, waiting_reason)
         _set_pending_waiting_for_extraction(info, waiting_reason, live_item=match)
     return match, True
+
+
+def _cleanup_unpackerr_output(import_path, download_path, moved_paths):
+    if not import_path or not download_path or not moved_paths:
+        return
+    normalized_import = os.path.normcase(os.path.normpath(import_path))
+    output_dirs = {
+        os.path.normcase(os.path.normpath(path))
+        for path in _get_unpackerr_output_dirs(download_path)
+    }
+    if normalized_import not in output_dirs:
+        return
+    if not all(os.path.exists(path) for path in moved_paths):
+        logger.info("Keeping Unpackerr output %s: imported files are missing from the library", import_path)
+        return
+    if len(_iter_importable_download_files(import_path)) > len(moved_paths):
+        logger.info("Keeping Unpackerr output %s: not all files were imported", import_path)
+        return
+    try:
+        shutil.rmtree(import_path)
+        logger.info("Removed Unpackerr output after import: %s", import_path)
+    except OSError as exc:
+        logger.warning("Failed to remove Unpackerr output %s: %s", import_path, exc)
 
 
 def _build_completed_match_text(item):
@@ -1966,9 +2018,12 @@ def _process_tracked_completed_item_locked(key, info, bucket):
         str(info.get("protocol") or "").strip().lower() == "torrent"
         and _should_wait_for_unpackerr(bucket.get("client_cfg"))
     ):
+        download_path = match.get("path")
         match, waiting = _prepare_unpackerr_import(info, match, bucket.get("client_cfg"))
         if waiting:
             return []
+    else:
+        download_path = None
     if retain_torrent:
         moved_result, move_reason = _move_completed_with_reason(
             match,
@@ -2017,6 +2072,8 @@ def _process_tracked_completed_item_locked(key, info, bucket):
         )
         if not ok:
             logger.warning("Failed to remove completed %s item %s: %s", info.get("protocol"), matched_id, message)
+    if download_path:
+        _cleanup_unpackerr_output(match.get("path"), download_path, moved_match_paths)
     return moved_match_paths
 
 

@@ -143,7 +143,6 @@ DEFAULT_SETTINGS = {
             "use_hardlinks_when_seeding": False,
             "wait_for_unpackerr": False,
             "unpackerr_timeout_minutes": 60,
-            "unpackerr_output_suffix": "_unpackerred",
         },
         "usenet_client": {
             "type": "sabnzbd",
